@@ -12,7 +12,8 @@ Le Mega n'a aucune logique de jeu. C'est un pont qui transporte les **octets bru
 837-10539** :
 
 - **Mega → hôte, toutes les 1 ms :** les contacts, le levier de vitesses, les trois potentiomètres et la réponse de la drive
-  board, tels que la carte E/S d'origine les verrait sur ses broches.
+  board, tels que la carte E/S d'origine les verrait sur ses broches, plus un octet d'information de la carte (le
+  cavalier d'écran).
 - **Hôte → Mega :** deux octets, l'ordre de la drive board et les lampes et compteurs, que le Mega recopie tels quels sur ses
   ports de sortie.
 
@@ -70,15 +71,20 @@ lampes, compteurs, drive board         <──  Mega  <──USB──  hôte : 
 
 | Sens | Longueur | Octets |
 |---|---|---|
-| Mega → hôte, toutes les 1 ms | 9 | `A5`, compteur, IN0, IN1, réponse de la drive board, volant, accélérateur, frein, somme |
+| Mega → hôte, toutes les 1 ms | 10 | `A6`, compteur, IN0, IN1, réponse de la drive board, volant, accélérateur, frein, BOARD, somme |
 | Hôte → Mega | 4 | `5A`, ordre de la drive board, lampes, somme |
 
+- **Ancien format :** les premiers programmes du Mega envoyaient une trame de 9 octets, d'en-tête `A5` : la même trame sans
+  l'octet BOARD, avec le cavalier d'écran JP8 dans le bit 1 de IN1. Le programme actuel n'envoie que `A6` ; un hôte devrait
+  quand même décoder `A5` (voir plus bas).
 - **Somme :** choisie pour que la somme de **tous** les octets de la trame, en-tête compris, vaille 0 modulo 256
   (`somme = (0x100 - somme des octets précédents) & 0xFF`).
 - **Compteur :** augmente de 1 à chaque trame et repart à 0 après 255. Un trou signale une trame perdue.
-- **Réception :** utiliser une fenêtre glissante. Y pousser chaque octet reçu ; dès qu'elle contient 9 octets, commence par
-  `A5` et a une somme nulle, c'est une trame. Après un octet perdu ou abîmé, la réception se recale toute seule
-  (`m2io::Receiver` dans `m2io_proto.h`).
+- **Réception :** utiliser une fenêtre glissante. Y pousser chaque octet reçu ; dès qu'elle contient 10 octets, commence par
+  `A6` et a une somme nulle, c'est une trame. Pour accepter aussi l'ancien format, tester de plus les 9 derniers octets :
+  en-tête `A5` et somme nulle. Après un octet perdu ou abîmé, la réception se recale toute seule (`m2io::StateReceiver` dans
+  `m2io_proto.h` fait les deux ; `m2io::decode_state` ramène l'une ou l'autre trame au même `State`). Une trame `A6` n'est
+  jamais prise pour une `A5` : ses 9 derniers octets ont pour somme `5A`.
 - **Envoi :** envoyer une trame d'ordres à chaque changement de l'octet de drive board ou de lampes, et **au moins toutes les
   16 ms** même si rien ne change.
 - **Chien de garde :** si le Mega ne reçoit aucune trame valide pendant **200 ms**, il envoie `00` à la drive board, éteint
@@ -91,7 +97,8 @@ Un bit « actif à 0 » vaut 0 quand le contact est appuyé.
 | Octet | Bits |
 |---|---|
 | **IN0** | 0 pièce 1 · 1 pièce 2 · 2 TEST · 3 SERVICE · 4 START · 5 VR1 · 6 VR2 · 7 VR3 (tous actifs à 0) |
-| **IN1** | 0 VR4 (actif à 0) · 1 cavalier d'écran JP8, voir plus bas · 2-3 non câblés, lus à 1 · 4-6 contacts du levier · 7 4e contact du levier |
+| **IN1** | 0 VR4 · 1 10A COURSE SELECT0 · 2 11A COURSE SELECT1 · 3 12A EMERGENCY · 4-6 contacts du levier · 7 16A / 4e contact du levier (tous actifs à 0) |
+| **BOARD** | 0 cavalier d'écran JP8 (0 = posé) · 1-7 réservés, toujours à 1 |
 | **Réponse de la drive board** | les 8 lignes qui reviennent de la drive board (port E de la carte E/S, en lecture) |
 | **Volant, accélérateur, frein** | les potentiomètres, de 0 à 255 (convertisseur 10 bits divisé par 4, comme le MSM6253 8 bits de la carte E/S) |
 | **Ordre de la drive board** | les 8 lignes vers la drive board (port E de la carte E/S, en écriture). `00` = moteur coupé |
@@ -99,11 +106,21 @@ Un bit « actif à 0 » vaut 0 quand le contact est appuyé.
 
 - **Les bits 0-1 des lampes commandent les compteurs de pièces d'origine :** chaque impulsion ajoute une pièce à un compteur
   mécanique. Ne pas s'en servir pour des essais.
-- **JP8** (cartes V2 et V3) relie D36 du Mega à la masse. Le bit 1 de IN1 vaut **0 quand le cavalier est posé** et 1 quand il est
-  retiré. Ce n'est pas une entrée du jeu : il sert à l'hôte pour choisir son écran au démarrage (posé = tube 4:3 par l'entrée HDMI
-  de la carte ou un adaptateur HDMI → VGA, retiré = dalle LVDS 16:9). L'usage qu'en fait l'hôte lui appartient. Avant de transmettre IN1 à la
-  carte E/S, forcer le bit 1 à 1 : Daytona n'utilise pas les bits 1-3 (MAME les marque inutilisés), qui valent 1 sur la carte
-  d'origine.
+- **10A, 11A et 12A** (bits 1-3 de IN1) sont les contacts de sélection de parcours et d'urgence de la borne Daytona USA
+  Special (sièges mobiles). Le Mega les lit sur D38 (10A), D35 (11A) et D34 (12A), avec des rappels internes. Une carte qui
+  ne les câble pas, comme la V5.1 publiée ici (D34, D35 et D38 ne sont reliées à rien), les lit à 1, leur état de repos : le
+  même programme sert à toutes les cartes. Le programme et le protocole prévoient ces entrées pour les cartes qui les
+  câblent. IN1 va tel quel à la carte E/S.
+- **BOARD** est une information de la carte, pas une entrée de la carte E/S : **ne jamais la donner au jeu.** Son bit 0 est le
+  cavalier d'écran JP8, qui relie D36 du Mega à la masse : il vaut **0 quand le cavalier est posé** et 1 quand il est retiré.
+  Il sert à l'hôte pour choisir son écran au démarrage (posé = tube 4:3 par l'entrée HDMI de la carte ou un adaptateur
+  HDMI → VGA, retiré = dalle LVDS 16:9). L'usage qu'en fait l'hôte lui appartient. Les bits 1-7 valent toujours 1.
+- **Dans l'ancienne trame `A5`**, JP8 était le bit 1 de IN1 et 10A n'avait pas d'entrée. `decode_state` ramène une telle trame
+  à la disposition actuelle : BOARD = `FE` plus JP8 (pris dans le bit 1 de IN1), et bit 1 de IN1 forcé à 1 (10A au repos),
+  si bien que le jeu ne voit jamais le cavalier.
+- **Variante HDMI :** compilé avec `-DM2IO_ECRAN_HDMI`, le programme du Mega annonce le bit 0 de BOARD à 1 (cavalier retiré)
+  quoi que lise D36, pour une carte dont D36 est lue à 0 sans cavalier et qui pilote un écran HDMI. Ne pas l'utiliser sur
+  une borne qui a le tube. Compilation : `arduino-cli compile --fqbn arduino:avr:mega --build-property "compiler.cpp.extra_flags=-DM2IO_ECRAN_HDMI" firmware/m2io-mega`.
 - **Le levier passe tel quel.** Les contacts de la borne produisent eux-mêmes le code de vitesse attendu par le jeu : ne pas
   le convertir. `daytona_gearbox_r` de MAME ne sert qu'à fabriquer ce code à partir de touches.
 
@@ -137,14 +154,14 @@ les dernières valeurs échangées avec le Mega.
 
 1. Ouvrir le port à 250 000 bauds. Tout jeter pendant 300 ms, puis attendre la première trame valide avant d'envoyer quoi que
    ce soit.
-2. Lire les trames dans un fil (thread) à part, à 1 kHz. Garder les derniers IN0, IN1, potentiomètres et réponse de la drive
+2. Lire les trames dans un fil (thread) à part, à 1 kHz. Garder les derniers IN0, IN1, BOARD, potentiomètres et réponse de la drive
    board là où le fil d'émulation peut les lire.
 3. **Filtrer les rebonds de IN0 et du bit 0 de IN1** (pièce, START, VR, TEST, SERVICE). Un appui compte tout de suite ; un
    relâchement ne compte qu'une fois le bit resté à 1 pendant environ **25 trames de suite** (25 ms).
    - Les contacts rebondissent jusqu'à environ 60 ms. Sans ce filtre, une pièce peut compter deux fois.
    - Le filtre allonge aussi chaque appui au-delà d'une trame du jeu (environ 17 ms) : une impulsion de pièce courte ne peut
      pas tomber entre deux lectures.
-4. Alimenter la carte E/S émulée avec ces valeurs (§ 6), bit 1 de IN1 forcé à 1.
+4. Alimenter la carte E/S émulée avec ces valeurs (§ 6) : IN1 tel que reçu. BOARD ne sert qu'à l'hôte : ne pas la donner au jeu.
 5. À chaque écriture de la carte émulée sur le port E ou le port F, envoyer `5A, ordre, lampes, somme`. Renvoyer aussi au
    moins toutes les 16 ms.
 6. **Ne plus rien envoyer quand l'émulation est en pause ou figée.** Le Mega remet alors la drive board et les lampes à l'état

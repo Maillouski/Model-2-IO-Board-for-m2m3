@@ -11,7 +11,7 @@ Arduino Mega, and what the host has to do with it.
 The Mega does no game logic. It's a bridge that carries the **raw port bytes of the original 837-10539 I/O board**:
 
 - **Mega → host, every 1 ms:** the switches, the shifter, the three potentiometers and the drive board's reply, exactly as the
-  original I/O board would see them on its pins.
+  original I/O board would see them on its pins, plus one byte of board information (the screen jumper).
 - **Host → Mega:** two bytes, the drive board command and the lamps/meters, which the Mega copies straight to its output ports.
 
 So the host has to **emulate the I/O board itself**, then connect that emulated board's ports to the Mega instead of a
@@ -69,14 +69,18 @@ can include it as is to build and decode frames.
 
 | Direction | Length | Bytes |
 |---|---|---|
-| Mega → host, every 1 ms | 9 | `A5`, sequence, IN0, IN1, drive board reply, steering, accelerator, brake, checksum |
+| Mega → host, every 1 ms | 10 | `A6`, sequence, IN0, IN1, drive board reply, steering, accelerator, brake, BOARD, checksum |
 | Host → Mega | 4 | `5A`, drive board command, lamps, checksum |
 
+- **Old format:** the first Mega programs sent a 9-byte frame with header `A5`: the same frame without the BOARD byte, with
+  the screen jumper JP8 in bit 1 of IN1. The current program only sends `A6`; a host should still decode `A5` (see below).
 - **Checksum:** chosen so that the sum of **all** the bytes of the frame, header included, is 0 modulo 256
   (`checksum = (0x100 - sum of the previous bytes) & 0xFF`).
 - **Sequence:** goes up by 1 per frame and wraps at 255, so a gap shows a lost frame.
-- **Receiving:** use a sliding window. Push each byte in; once the window holds 9 bytes, starts with `A5` and sums to 0, you
-  have a frame. After a lost or damaged byte, this falls back into step by itself (`m2io::Receiver` in `m2io_proto.h`).
+- **Receiving:** use a sliding window. Push each byte in; once the window holds 10 bytes, starts with `A6` and sums to 0, you
+  have a frame. To accept the old format too, also test the last 9 bytes: header `A5` and a sum of 0. After a lost or damaged
+  byte, this falls back into step by itself (`m2io::StateReceiver` in `m2io_proto.h` does both; `m2io::decode_state` turns
+  either frame into the same `State`). An `A6` frame is never taken for an `A5` one: its last 9 bytes sum to `5A`.
 - **Sending:** send a command frame whenever the drive or lamps byte changes, and **at least once every 16 ms** even if
   nothing changed.
 - **Watchdog:** if the Mega gets no valid frame for **200 ms**, it sends `00` to the drive board, switches off every lamp and
@@ -89,7 +93,8 @@ Bits marked "active low" read 0 when the switch is pressed.
 | Byte | Bits |
 |---|---|
 | **IN0** | 0 coin 1 · 1 coin 2 · 2 TEST · 3 SERVICE · 4 START · 5 VR1 · 6 VR2 · 7 VR3 (all active low) |
-| **IN1** | 0 VR4 (active low) · 1 screen jumper JP8, see below · 2-3 not wired, read as 1 · 4-6 shifter contacts · 7 4th shifter contact |
+| **IN1** | 0 VR4 · 1 10A COURSE SELECT0 · 2 11A COURSE SELECT1 · 3 12A EMERGENCY · 4-6 shifter contacts · 7 16A / 4th shifter contact (all active low) |
+| **BOARD** | 0 screen jumper JP8 (0 = fitted) · 1-7 reserved, always 1 |
 | **Drive board reply** | the 8 lines coming back from the drive board (I/O board port E, read) |
 | **Steering, accelerator, brake** | the potentiometers, 0-255 (10-bit ADC divided by 4, like the I/O board's 8-bit MSM6253) |
 | **Drive board command** | the 8 lines to the drive board (I/O board port E, write). `00` = motor off |
@@ -97,10 +102,21 @@ Bits marked "active low" read 0 when the switch is pressed.
 
 - **Lamps bits 0-1 drive the original coin meters:** every pulse adds one coin to a mechanical counter. Don't use them for
   testing.
-- **JP8** (V2 and V3 boards) ties the Mega's D36 to ground. IN1 bit 1 reads **0 when the jumper is fitted** and 1 when it's removed.
-  It's not a game input: it's there so the host can choose its screen at start-up (fitted = CRT 4:3 through the board's HDMI input or an
-  HDMI-to-VGA adapter, removed = LVDS 16:9). How the host uses it is up to the host. Before you hand IN1 to the I/O board, set bit 1 to 1:
-  bits 1-3 aren't used by Daytona (MAME marks them unused) and read 1 on the original board.
+- **10A, 11A and 12A** (IN1 bits 1-3) are the course select and emergency contacts of the Daytona USA Special (motion seats)
+  cabinet. The Mega reads them on D38 (10A), D35 (11A) and D34 (12A), with internal pull-ups. A board that doesn't wire them,
+  such as the V5.1 board published here (D34, D35 and D38 are connected to nothing), reads 1, their idle state: the same
+  program serves every board. The program and the protocol provide for these inputs on boards that wire them. IN1 goes to the
+  I/O board as it is.
+- **BOARD** is board information, not an I/O board input: **never give it to the game.** Bit 0 is the screen jumper JP8, which
+  ties the Mega's D36 to ground: it reads **0 when the jumper is fitted** and 1 when it's removed. It's there so the host can
+  choose its screen at start-up (fitted = CRT 4:3 through the board's HDMI input or an HDMI-to-VGA adapter, removed = LVDS
+  16:9). How the host uses it is up to the host. Bits 1-7 are always 1.
+- **In the old `A5` frame**, JP8 was bit 1 of IN1 and 10A had no input. `decode_state` turns such a frame into the current
+  layout: BOARD = `FE` plus JP8 (taken from bit 1 of IN1), and IN1 bit 1 forced to 1 (10A idle), so the game never sees the
+  jumper.
+- **HDMI variant:** compiling the Mega program with `-DM2IO_ECRAN_HDMI` makes it report BOARD bit 0 as 1 (jumper removed)
+  whatever D36 reads, for a board whose D36 reads 0 without a jumper and that drives an HDMI screen. Don't use it on a cabinet
+  that has the CRT. Build: `arduino-cli compile --fqbn arduino:avr:mega --build-property "compiler.cpp.extra_flags=-DM2IO_ECRAN_HDMI" firmware/m2io-mega`.
 - **The shifter is passed raw.** The cabinet's own contacts produce the gear code the game expects, so don't convert it.
   MAME's `daytona_gearbox_r` only exists to build that code from keys.
 
@@ -133,14 +149,14 @@ exchanged with the Mega.
 ## 7. What your host has to do
 
 1. Open the port at 250 000 baud. Drop everything for 300 ms, then wait for the first valid frame before sending anything.
-2. Read frames on their own thread, at 1 kHz. Keep the latest IN0, IN1, potentiometers and drive reply where the emulation
-   thread can read them.
+2. Read frames on their own thread, at 1 kHz. Keep the latest IN0, IN1, BOARD, potentiometers and drive reply where the
+   emulation thread can read them.
 3. **Debounce IN0 and IN1 bit 0** (coin, START, VR, TEST, SERVICE). A press counts at once; a release counts only once the
    bit has stayed at 1 for about **25 consecutive frames** (25 ms).
    - Switches bounce for up to about 60 ms. Without this filter, one coin can count twice.
    - The filter also stretches every press past one game frame (about 17 ms), so a short coin pulse can't fall between two
      reads.
-4. Feed the emulated I/O board from those values (§ 6), with IN1 bit 1 forced to 1.
+4. Feed the emulated I/O board from those values (§ 6): IN1 as received. BOARD is for the host only: don't give it to the game.
 5. Each time the emulated board writes port E or port F, send `5A, command, lamps, checksum`. Also resend at least every
    16 ms.
 6. **Stop sending while the emulation is paused or frozen.** The Mega then puts the drive board and the lamps in the safe
